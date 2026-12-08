@@ -15,6 +15,7 @@
     "storage:local"
   ],
   "cross_plugin_access": [],
+  "icon_url": "https://cdn-icons-png.flaticon.com/512/12751/12751048.png",
   "ui_slots": ["playerbar:menu"],
   "category": "metadata",
   "provides": ["metadata"],
