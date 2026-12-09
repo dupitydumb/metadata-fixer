@@ -1056,41 +1056,38 @@ function collectChecked(results) {
   return out;
 }
 
-async function applyChecked(results) {
-  var update = hostUpdate(), batch = { id: Date.now(), when: new Date().toISOString(), items: [] };
+// One commit path for auto-fix, manual edits and bulk overrides.
+// item: { id, title, cover: {value, current} | null, text: { field: {value, current} } }
+async function commit(items, source) {
+  var update = hostUpdate();
+  var batch = { id: Date.now(), when: new Date().toISOString(), source: source || "auto", items: [] };
   var summary = { tracks: 0, covers: 0, texts: 0, failed: 0, textSkipped: 0 };
-  var work = collectChecked(results);
-  for (var i = 0; i < work.length; i++) {
-    var p = work[i].proposal, item = { id: p.local.id, title: p.local.title, old: {}, applied: [] };
-    var patch = {}, oldPatch = {}, ok = false;
-    work[i].fields.forEach(function (k) {
-      var f = p.fields[k];
-      if (k === "cover") return;
-      patch[k] = f.value; oldPatch[k] = f.current;
-    });
+  for (var i = 0; i < items.length; i++) {
+    var it = items[i], rec = { id: it.id, title: it.title, old: {}, applied: [] };
     try {
-      if (work[i].fields.indexOf("cover") >= 0) {
-        var cover = p.fields.cover;
-        await api.library.updateTrackCoverUrl(p.local.id, cover.value);
-        item.applied.push("cover");
-        if (isUrl(cover.current)) item.old.cover = cover.current;
-        summary.covers++; ok = true;
+      if (it.cover) {
+        await api.library.updateTrackCoverUrl(it.id, it.cover.value);
+        rec.applied.push("cover");
+        if (isUrl(it.cover.current)) rec.old.cover = it.cover.current;
+        summary.covers++;
       }
-      var keys = Object.keys(patch);
+      var keys = Object.keys(it.text || {});
       if (keys.length) {
         if (update) {
-          await update(p.local.id, patch, { writeTags: !!CFG.writeTags });
-          keys.forEach(function (k) { item.applied.push(k); item.old[k] = oldPatch[k]; });
-          summary.texts += keys.length; ok = true;
+          var patch = {};
+          keys.forEach(function (k) { patch[k] = it.text[k].value; });
+          await update(it.id, patch, { writeTags: !!CFG.writeTags });
+          keys.forEach(function (k) { rec.applied.push(k); rec.old[k] = it.text[k].current; });
+          summary.texts += keys.length;
         } else {
           summary.textSkipped += keys.length;
         }
       }
-      if (ok) { summary.tracks++; if (item.applied.length) batch.items.push(item); }
     } catch (error) {
       summary.failed++;
-      log.warn("Apply failed for " + p.local.title + ": " + (error && error.message || error));
+      log.warn("Apply failed for " + it.title + ": " + (error && error.message || error));
     }
+    if (rec.applied.length) { summary.tracks++; batch.items.push(rec); }
   }
   if (batch.items.length) {
     var history = await loadHistory();
@@ -1098,6 +1095,23 @@ async function applyChecked(results) {
     await saveHistory(history);
   }
   return summary;
+}
+
+async function applyChecked(results) {
+  var items = collectChecked(results).map(function (w) {
+    var p = w.proposal, item = { id: p.local.id, title: p.local.title, cover: null, text: {} };
+    w.fields.forEach(function (k) {
+      var f = p.fields[k];
+      if (k === "cover") item.cover = { value: f.value, current: f.current };
+      else item.text[k] = { value: f.value, current: f.current };
+    });
+    return item;
+  });
+  return commit(items, "auto");
+}
+
+async function loadLibraryTracks() {
+  return (await api.library.getTracks()) || [];
 }
 
 async function undoBatch(batchId) {
@@ -1150,52 +1164,79 @@ async function pickTracks(scope, limit) {
 // ---------------------------------------------------------------- UI
 var STYLE_ID = "metadata-fixer-style";
 var SLOT = "playerbar:menu";
-var S = { view: "setup", results: [], scan: null, msg: "", history: [] };
-var ui = { root: null, overlay: null, button: null, body: null, timer: null };
+var S = { tab: "library", view: "setup", results: [], scan: null, msg: "", history: [] };
+var L = { tracks: null, loading: false, q: "", filter: "all", sort: "title", shown: 60, sel: {}, edit: null, bulk: false };
+var E = null;
+var ui = { root: null, overlay: null, button: null, body: null, tabs: null, timer: null };
 
 var CSS = [
   ".mf-pb{display:flex;align-items:center;gap:8px;min-height:44px;width:100%;padding:0 12px;background:transparent;border:0;color:inherit;cursor:pointer;font:inherit}",
-  ".mf-overlay{position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:99998;display:none}",
+  ".mf-overlay{position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:99998;display:none}",
   ".mf-overlay.open{display:block}",
-  ".mf-root{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);width:min(560px,94vw);max-height:min(720px,88vh);display:none;flex-direction:column;padding:12px;background:var(--bg-surface,#1b1b1f);border:1px solid var(--border-color,#333);border-radius:var(--radius-md,12px);color:var(--text-primary,#eee);font-size:13px;z-index:99999;box-shadow:0 20px 60px rgba(0,0,0,.5)}",
+  ".mf-root{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);width:min(780px,96vw);height:min(760px,92vh);display:none;flex-direction:column;padding:14px;background:var(--bg-surface,#1b1b1f);border:1px solid var(--border-color,#333);border-radius:var(--radius-md,14px);color:var(--text-primary,#eee);font-size:13px;z-index:99999;box-shadow:0 24px 70px rgba(0,0,0,.55)}",
   ".mf-root.open{display:flex}",
-  ".mf-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:2px 2px 8px}",
-  ".mf-tabs{display:flex;gap:4px;margin-bottom:8px}",
-  ".mf-tab{flex:1;min-height:36px;border:1px solid var(--border-color,#333);background:transparent;color:var(--text-secondary,#aaa);border-radius:var(--radius-sm,6px);cursor:pointer}",
-  ".mf-tab[aria-selected=true]{background:var(--accent-primary,#2dd4bf);border-color:transparent;color:#000;font-weight:600}",
-  ".mf-body{overflow-y:auto;min-height:140px;padding-right:2px}",
-  ".mf-btn{min-width:44px;min-height:44px;border:1px solid var(--border-color,#333);background:var(--bg-base,#111);color:var(--text-primary,#eee);border-radius:var(--radius-sm,6px);cursor:pointer;padding:0 12px;font:inherit}",
+  ".mf-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:0 2px 10px}",
+  ".mf-head b{font-size:15px}",
+  ".mf-tabs{display:flex;gap:4px;margin-bottom:10px;padding:3px;background:var(--bg-base,#111);border-radius:var(--radius-sm,8px)}",
+  ".mf-tab{flex:1;min-height:38px;border:0;background:transparent;color:var(--text-secondary,#aaa);border-radius:var(--radius-sm,6px);cursor:pointer;font:inherit}",
+  ".mf-tab[aria-selected=true]{background:var(--bg-surface,#26262b);color:var(--text-primary,#eee);font-weight:600;box-shadow:0 1px 0 rgba(255,255,255,.06) inset}",
+  ".mf-body{flex:1;overflow-y:auto;min-height:0;padding-right:2px}",
+  ".mf-btn{min-width:44px;min-height:40px;border:1px solid var(--border-color,#333);background:var(--bg-base,#111);color:var(--text-primary,#eee);border-radius:var(--radius-sm,8px);cursor:pointer;padding:0 14px;font:inherit}",
+  ".mf-btn:hover:not([disabled]){border-color:var(--text-secondary,#777)}",
   ".mf-btn[disabled]{opacity:.4;cursor:default}",
   ".mf-btn.mf-primary{background:var(--accent-primary,#2dd4bf);color:#000;border-color:transparent;font-weight:600}",
-  ".mf-sec{margin:10px 2px 4px;color:var(--text-secondary,#aaa);font-size:11px;text-transform:uppercase;letter-spacing:.06em}",
-  ".mf-line{display:flex;align-items:center;gap:8px;min-height:40px;padding:2px 2px;flex-wrap:wrap}",
+  ".mf-btn.mf-ghost{background:transparent}",
+  ".mf-sec{margin:14px 2px 6px;color:var(--text-secondary,#aaa);font-size:11px;text-transform:uppercase;letter-spacing:.07em}",
+  ".mf-line{display:flex;align-items:center;gap:8px;min-height:40px;padding:2px;flex-wrap:wrap}",
   ".mf-line label{display:flex;align-items:center;gap:6px;cursor:pointer}",
-  ".mf-line select,.mf-line input[type=number]{min-height:36px;background:var(--bg-base,#111);color:inherit;border:1px solid var(--border-color,#333);border-radius:var(--radius-sm,6px);padding:0 8px;font:inherit}",
-  ".mf-note{padding:8px 2px;color:var(--text-secondary,#aaa);line-height:1.4}",
+  ".mf-in,.mf-line select,.mf-sel{min-height:40px;background:var(--bg-base,#111);color:inherit;border:1px solid var(--border-color,#333);border-radius:var(--radius-sm,8px);padding:0 10px;font:inherit;box-sizing:border-box}",
+  ".mf-in{width:100%}",
+  ".mf-in:focus,.mf-sel:focus{outline:2px solid var(--accent-primary,#2dd4bf);outline-offset:-1px}",
+  ".mf-in.chg{border-color:var(--accent-primary,#2dd4bf);background:rgba(45,212,191,.08)}",
+  ".mf-note{padding:8px 2px;color:var(--text-secondary,#aaa);line-height:1.45}",
+  ".mf-banner{margin:6px 0;padding:8px 10px;border-radius:var(--radius-sm,8px);background:rgba(245,158,11,.1);border:1px solid rgba(245,158,11,.35);color:#f5b942;line-height:1.4}",
   ".mf-err{color:#f87171}.mf-ok{color:var(--accent-primary,#2dd4bf)}",
-  ".mf-bar{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0}",
+  ".mf-bar{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0;align-items:center}",
+  ".mf-grow{flex:1;min-width:140px}",
+  ".mf-sticky{position:sticky;top:0;z-index:2;background:var(--bg-surface,#1b1b1f);padding:4px 0 6px}",
   ".mf-prog{height:8px;border-radius:4px;background:var(--bg-base,#111);overflow:hidden}",
-  ".mf-prog>i{display:block;height:100%;background:var(--accent-primary,#2dd4bf);width:0}",
-  ".mf-row{border:1px solid var(--border-color,#333);border-radius:var(--radius-sm,8px);margin:6px 0;background:var(--bg-base,#111)}",
-  ".mf-rowhead{display:flex;align-items:center;gap:8px;padding:6px;cursor:pointer}",
-  ".mf-thumb{width:44px;height:44px;border-radius:4px;object-fit:cover;background:var(--bg-surface,#222);flex:none}",
+  ".mf-prog>i{display:block;height:100%;background:var(--accent-primary,#2dd4bf);width:0;transition:width .2s}",
+  ".mf-row{border:1px solid var(--border-color,#2a2a2f);border-radius:var(--radius-sm,10px);margin:5px 0;background:var(--bg-base,#111)}",
+  ".mf-row.sel{border-color:var(--accent-primary,#2dd4bf)}",
+  ".mf-rowhead{display:flex;align-items:center;gap:10px;padding:7px 8px;cursor:pointer;min-height:56px}",
+  ".mf-rowhead:hover{background:rgba(255,255,255,.03)}",
+  ".mf-check{width:20px;height:20px;flex:none;cursor:pointer}",
+  ".mf-thumb{width:44px;height:44px;border-radius:6px;object-fit:cover;background:var(--bg-surface,#222);flex:none}",
   ".mf-ph{display:inline-block}",
   ".mf-meta{flex:1;min-width:0}",
   ".mf-title{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}",
   ".mf-sub{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--text-secondary,#aaa);font-size:12px}",
-  ".mf-chip{display:inline-block;padding:1px 7px;border-radius:999px;font-size:11px;border:1px solid var(--border-color,#444);color:var(--text-secondary,#aaa);margin-right:4px}",
+  ".mf-chip{display:inline-block;padding:1px 8px;border-radius:999px;font-size:11px;border:1px solid var(--border-color,#444);color:var(--text-secondary,#aaa);margin-right:4px;white-space:nowrap}",
   ".mf-chip.hi{border-color:var(--accent-primary,#2dd4bf);color:var(--accent-primary,#2dd4bf)}",
   ".mf-chip.lo{border-color:#f59e0b;color:#f59e0b}",
-  ".mf-detail{padding:4px 8px 10px;border-top:1px solid var(--border-color,#333)}",
-  ".mf-f{display:grid;grid-template-columns:auto 64px 1fr;gap:6px 8px;align-items:center;padding:4px 0}",
+  ".mf-chip.miss{border-color:#f59e0b66;color:#f5b942}",
+  ".mf-detail{padding:6px 10px 12px;border-top:1px solid var(--border-color,#2a2a2f)}",
+  ".mf-f{display:grid;grid-template-columns:auto 70px 1fr;gap:6px 8px;align-items:center;padding:4px 0}",
   ".mf-f .mf-val{min-width:0;overflow-wrap:anywhere}",
   ".mf-old{color:var(--text-secondary,#aaa);text-decoration:line-through;margin-right:6px}",
-  ".mf-opts{display:flex;gap:6px;flex-wrap:wrap;margin:2px 0 4px 0;grid-column:1/-1}",
-  ".mf-opt{border:2px solid transparent;border-radius:6px;padding:0;background:none;cursor:pointer;position:relative}",
+  ".mf-opts{display:flex;gap:6px;flex-wrap:wrap;margin:2px 0 4px;grid-column:1/-1}",
+  ".mf-opt{border:2px solid transparent;border-radius:8px;padding:0;background:none;cursor:pointer;position:relative}",
   ".mf-opt.sel{border-color:var(--accent-primary,#2dd4bf)}",
-  ".mf-opt span{position:absolute;left:2px;bottom:2px;font-size:10px;background:rgba(0,0,0,.7);color:#fff;padding:0 4px;border-radius:3px}",
-  ".mf-opt .mf-thumb{width:64px;height:64px}"
+  ".mf-opt span{position:absolute;left:3px;bottom:3px;font-size:10px;background:rgba(0,0,0,.75);color:#fff;padding:0 5px;border-radius:3px}",
+  ".mf-opt .mf-thumb{width:68px;height:68px}",
+  ".mf-edit-top{display:flex;gap:14px;align-items:flex-start;flex-wrap:wrap;margin-bottom:6px}",
+  ".mf-edit-art{display:flex;gap:8px;align-items:center}",
+  ".mf-edit-art .mf-thumb{width:96px;height:96px;border-radius:8px}",
+  ".mf-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:10px 14px;margin-top:6px}",
+  ".mf-fld label{display:block;margin:0 0 3px;color:var(--text-secondary,#aaa);font-size:12px}",
+  ".mf-was{margin-top:2px;font-size:11px;color:var(--text-secondary,#999)}",
+  ".mf-sugg{margin:4px 4px 0 0;min-height:30px;padding:0 10px;border-radius:999px;border:1px dashed var(--border-color,#555);background:transparent;color:var(--text-secondary,#bbb);cursor:pointer;font:inherit;font-size:12px;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}",
+  ".mf-sugg:hover{border-color:var(--accent-primary,#2dd4bf);color:var(--accent-primary,#2dd4bf)}",
+  "@media (max-width:520px){.mf-root{width:100vw;height:100vh;max-height:100vh;border-radius:0;top:0;left:0;transform:none}.mf-edit-art .mf-thumb{width:72px;height:72px}}"
 ].join("\n");
+
+var EDIT_FIELDS = ["title", "artist", "album", "genre", "year", "track_number", "disc_number"];
+var NUMERIC = { year: 1, track_number: 1, disc_number: 1 };
 
 function h(tag, props, children) {
   var el = document.createElement(tag);
@@ -1214,33 +1255,19 @@ function h(tag, props, children) {
   return el;
 }
 
-function displayable(url) { return /^(?:https?:|data:|blob:|asset:|http:\/\/asset\.localhost)/i.test(String(url || "")); }
+function displayable(url) { return /^(?:https?:|data:|blob:|asset:)/i.test(String(url || "")); }
 
-function thumb(url) {
+function thumb(url, cls) {
   if (displayable(url)) {
-    var img = h("img", { class: "mf-thumb", src: url, alt: "", loading: "lazy", referrerpolicy: "no-referrer" });
+    var img = h("img", { class: "mf-thumb " + (cls || ""), src: url, alt: "", loading: "lazy", referrerpolicy: "no-referrer" });
     img.addEventListener("error", function () { img.style.visibility = "hidden"; });
     return img;
   }
-  return h("div", { class: "mf-thumb mf-ph" });
+  return h("div", { class: "mf-thumb mf-ph " + (cls || "") });
 }
 
 function confChip(conf) {
-  var pct = Math.round(conf * 100);
-  return h("span", { class: "mf-chip " + (conf >= 0.85 ? "hi" : conf < 0.78 ? "lo" : ""), text: pct + "%" });
-}
-
-function render() {
-  if (!ui.body) return;
-  var keep = ui.body.scrollTop;
-  ui.body.textContent = "";
-  var nodes = S.view === "setup" ? viewSetup() : S.view === "scan" ? viewScan() : S.view === "results" ? viewResults() : viewHistory();
-  [].concat(nodes).forEach(function (n) { if (n) ui.body.appendChild(n); });
-  ui.body.scrollTop = keep;
-  Array.prototype.forEach.call(ui.tabs.children, function (b) {
-    var on = b.dataset.tab === "history" ? S.view === "history" : S.view !== "history";
-    b.setAttribute("aria-selected", String(on));
-  });
+  return h("span", { class: "mf-chip " + (conf >= 0.85 ? "hi" : conf < 0.78 ? "lo" : ""), text: Math.round(conf * 100) + "%" });
 }
 
 function check(label, checked, onchange, disabled) {
@@ -1249,20 +1276,381 @@ function check(label, checked, onchange, disabled) {
   return h("label", {}, [input, label]);
 }
 
-function select(options, value, onchange) {
-  var el = h("select", {}, options.map(function (o) { return h("option", { value: o[0], text: o[1], selected: String(o[0]) === String(value) }); }));
+function select(options, value, onchange, cls) {
+  var el = h("select", { class: cls || "mf-sel" }, options.map(function (o) { return h("option", { value: o[0], text: o[1], selected: String(o[0]) === String(value) }); }));
   el.addEventListener("change", function () { onchange(el.value); });
   return el;
 }
 
-// ---- setup
+function render() {
+  if (!ui.body) return;
+  var keep = ui.body.scrollTop;
+  ui.body.textContent = "";
+  var nodes;
+  if (S.tab === "history") nodes = viewHistory();
+  else if (S.tab === "fix") nodes = S.view === "scan" ? viewScan() : S.view === "results" ? viewResults() : viewSetup();
+  else if (L.edit != null && E) nodes = viewEditor();
+  else if (L.bulk) nodes = viewBulk();
+  else nodes = viewLibrary();
+  [].concat(nodes).forEach(function (n) { if (n) ui.body.appendChild(n); });
+  ui.body.scrollTop = keep;
+  Array.prototype.forEach.call(ui.tabs.children, function (b) { b.setAttribute("aria-selected", String(b.dataset.tab === S.tab)); });
+  var fixTab = ui.tabs.querySelector('[data-tab="fix"]');
+  if (fixTab) {
+    var n = S.results.filter(function (r) { return r.status === "found"; }).length;
+    fixTab.textContent = n && S.view === "results" ? "Auto-fix (" + n + ")" : "Auto-fix";
+  }
+}
+
+function goTab(tab) {
+  S.tab = tab; S.msg = "";
+  if (tab === "fix") S.view = S.view === "scan" ? "scan" : S.results.length ? "results" : "setup";
+  if (tab === "history") loadHistory().then(function (list) { S.history = list; render(); });
+  render();
+}
+
+// ---------------------------------------------------------------- library
+async function refreshLibrary() {
+  L.loading = true;
+  render();
+  try { L.tracks = await loadLibraryTracks(); }
+  catch (error) { L.tracks = []; S.msg = "Could not read your library: " + (error && error.message || error); }
+  L.loading = false;
+  render();
+}
+
+function trackFlags(l) {
+  var f = [];
+  if (isBlank(l.cover)) f.push("no cover");
+  if (isBlank(l.album)) f.push("no album");
+  if (isBlank(l.genre)) f.push("no genre");
+  if (!l.year) f.push("no year");
+  return f;
+}
+
+function filteredTracks() {
+  var terms = fullNorm(L.q).split(" ").filter(Boolean);
+  var list = (L.tracks || []).filter(function (t) {
+    var l = readLocal(t);
+    if (terms.length) {
+      var hay = fullNorm(l.title + " " + l.artist + " " + l.album);
+      for (var i = 0; i < terms.length; i++) if (hay.indexOf(terms[i]) < 0) return false;
+    }
+    if (L.filter === "nocover") return isBlank(l.cover);
+    if (L.filter === "missing") return missingAny(l);
+    if (L.filter === "local") return !isExternal(t);
+    if (L.filter === "external") return isExternal(t);
+    return true;
+  });
+  var key = L.sort;
+  var cmp = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+  list.sort(function (a, b) {
+    var x = readLocal(a), y = readLocal(b);
+    var r = cmp.compare(String(x[key] || ""), String(y[key] || ""));
+    return r || cmp.compare(x.title, y.title);
+  });
+  return list;
+}
+
+function selectedTracks() {
+  return (L.tracks || []).filter(function (t) { return L.sel[t.id]; });
+}
+
+var libRefs = { list: null, count: null, bulk: null, filtered: [] };
+
+function libRow(t) {
+  var l = readLocal(t), flags = trackFlags(l);
+  var row;
+  var box = h("input", { type: "checkbox", class: "mf-check", checked: !!L.sel[t.id], "aria-label": "Select " + l.title });
+  box.addEventListener("click", function (e) { e.stopPropagation(); });
+  box.addEventListener("change", function () {
+    if (box.checked) L.sel[t.id] = true; else delete L.sel[t.id];
+    row.classList.toggle("sel", box.checked);
+    updateBulkBar();
+  });
+  var chips = flags.slice(0, 3).map(function (f) { return h("span", { class: "mf-chip miss", text: f }); });
+  if (isExternal(t)) chips.unshift(h("span", { class: "mf-chip", text: String(t.source_type) }));
+  row = h("div", { class: "mf-row" + (L.sel[t.id] ? " sel" : "") }, [
+    h("div", { class: "mf-rowhead", onclick: function () { openEditor(t); } }, [
+      box, thumb(l.cover),
+      h("div", { class: "mf-meta" }, [
+        h("div", { class: "mf-title", text: l.title || "(untitled)" }),
+        h("div", { class: "mf-sub", text: [l.artist, l.album].filter(Boolean).join(" · ") })
+      ]),
+      h("div", {}, chips)
+    ])
+  ]);
+  return row;
+}
+
+function fillList() {
+  if (!libRefs.list) return;
+  var all = filteredTracks();
+  libRefs.list.textContent = "";
+  all.slice(0, L.shown).forEach(function (t) { libRefs.list.appendChild(libRow(t)); });
+  if (!all.length) libRefs.list.appendChild(h("div", { class: "mf-note", text: L.tracks && L.tracks.length ? "No tracks match." : "Your library is empty." }));
+  if (all.length > L.shown) {
+    libRefs.list.appendChild(h("div", { class: "mf-bar" }, [h("button", { class: "mf-btn", text: "Show " + Math.min(60, all.length - L.shown) + " more", onclick: function () { L.shown += 60; fillList(); } })]));
+  }
+  if (libRefs.count) libRefs.count.textContent = all.length + " of " + (L.tracks ? L.tracks.length : 0) + " tracks";
+  libRefs.filtered = all;
+  updateBulkBar();
+}
+
+function updateBulkBar() {
+  if (!libRefs.bulk) return;
+  var n = selectedTracks().length;
+  libRefs.bulk.textContent = "";
+  if (!n) { libRefs.bulk.style.display = "none"; return; }
+  libRefs.bulk.style.display = "flex";
+  libRefs.bulk.appendChild(h("span", { class: "mf-grow", text: n + " selected" }));
+  libRefs.bulk.appendChild(h("button", { class: "mf-btn mf-primary", text: "Auto-fix " + n, onclick: function () { startScan(selectedTracks()); } }));
+  libRefs.bulk.appendChild(h("button", { class: "mf-btn", text: "Edit " + n + "…", onclick: function () { L.bulk = true; render(); } }));
+  libRefs.bulk.appendChild(h("button", { class: "mf-btn mf-ghost", text: "Clear", onclick: function () { L.sel = {}; fillList(); } }));
+}
+
+function viewLibrary() {
+  if (L.tracks == null || L.loading) {
+    if (L.tracks == null && !L.loading) refreshLibrary();
+    return h("div", { class: "mf-note", text: "Loading your library…" });
+  }
+  var search = h("input", { class: "mf-in mf-grow", type: "search", placeholder: "Search title, artist or album", value: L.q, "aria-label": "Search library" });
+  search.addEventListener("input", function () { L.q = search.value; L.shown = 60; fillList(); });
+  libRefs.count = h("span", { class: "mf-sub" });
+  libRefs.list = h("div");
+  libRefs.bulk = h("div", { class: "mf-bar", style: "display:none" });
+  var toolbar = h("div", { class: "mf-sticky" }, [
+    h("div", { class: "mf-bar", style: "margin:0 0 6px" }, [
+      search,
+      select([["all", "All tracks"], ["nocover", "No cover"], ["missing", "Missing cover, album, genre or year"], ["local", "Local files"], ["external", "External (streamed)"]], L.filter,
+        function (v) { L.filter = v; L.shown = 60; fillList(); }),
+      select([["title", "Sort: title"], ["artist", "Sort: artist"], ["album", "Sort: album"], ["year", "Sort: year"], ["genre", "Sort: genre"]], L.sort,
+        function (v) { L.sort = v; fillList(); })
+    ]),
+    h("div", { class: "mf-bar", style: "margin:0" }, [
+      libRefs.count,
+      h("span", { class: "mf-grow" }),
+      h("button", { class: "mf-btn mf-ghost", text: "Select all shown", onclick: function () { (libRefs.filtered || []).forEach(function (t) { L.sel[t.id] = true; }); fillList(); } }),
+      h("button", { class: "mf-btn mf-ghost", text: "Reload", onclick: refreshLibrary })
+    ]),
+    libRefs.bulk
+  ]);
+  var nodes = [toolbar, S.msg ? h("div", { class: "mf-note " + (/failed|Could not/.test(S.msg) ? "mf-err" : "mf-ok"), text: S.msg }) : null, libRefs.list];
+  fillList();
+  return nodes;
+}
+
+// ---------------------------------------------------------------- editor
+function openEditor(track) {
+  var l = readLocal(track);
+  E = { track: track, local: l, vals: {}, cover: l.cover, proposal: null, busy: false, msg: "", err: "" };
+  EDIT_FIELDS.forEach(function (k) { var v = currentOf(l, k); E.vals[k] = v ? String(v) : ""; });
+  L.edit = track.id;
+  S.msg = "";
+  render();
+}
+
+function closeEditor() { L.edit = null; E = null; S.msg = ""; render(); }
+
+function origString(k) { var v = currentOf(E.local, k); return v ? String(v) : ""; }
+
+// An empty input means "leave as is". Returns { cover, text, error }.
+function editorDiff() {
+  var text = {}, error = "";
+  EDIT_FIELDS.forEach(function (k) {
+    var raw = String(E.vals[k] == null ? "" : E.vals[k]).trim(), orig = origString(k);
+    if (raw === "" || raw === orig) return;
+    if (NUMERIC[k]) {
+      var n = Number(raw);
+      if (!/^\d+$/.test(raw) || (k === "year" && (n < 1000 || n > 2999))) {
+        error = error || (LABELS[k] + " must be a whole number" + (k === "year" ? " between 1000 and 2999" : "") + ".");
+        return;
+      }
+      text[k] = { value: n, current: E.local[k] || 0 };
+    } else {
+      text[k] = { value: raw, current: E.local[k] || "" };
+    }
+  });
+  var coverRaw = String(E.cover || "").trim();
+  var cover = coverRaw && coverRaw !== E.local.cover ? { value: coverRaw, current: E.local.cover } : null;
+  if (cover && !isUrl(cover.value)) { error = error || "Cover must be an http(s) image URL."; cover = null; }
+  return { cover: cover, text: text, error: error };
+}
+
+async function findForEditor() {
+  E.busy = true; E.msg = "Searching iTunes, Deezer and Melon…"; render();
+  try { E.proposal = await analyze(E.track); E.msg = E.proposal.status === "nomatch" ? "No confident match found." : ""; }
+  catch (error) { E.msg = "Lookup failed: " + (error && error.message || error); }
+  E.busy = false; render();
+}
+
+async function reloadAfterWrite() {
+  try { L.tracks = await loadLibraryTracks(); } catch (_) {}
+}
+
+async function saveEditor() {
+  var d = editorDiff();
+  if (d.error) { E.err = d.error; render(); return; }
+  var item = { id: E.local.id, title: E.local.title, cover: d.cover, text: d.text };
+  if (!item.cover && !Object.keys(item.text).length) return;
+  var id = E.local.id;
+  E.busy = true; E.err = ""; render();
+  var res = await commit([item], "manual");
+  await reloadAfterWrite();
+  var fresh = (L.tracks || []).filter(function (t) { return t.id === id; })[0];
+  var note = res.failed ? "Save failed, see the console." :
+    "Saved" + (res.covers ? " cover" : "") + (res.covers && res.texts ? " and" : "") + (res.texts ? " " + res.texts + " field" + (res.texts === 1 ? "" : "s") : "") + "." +
+    (res.textSkipped ? " " + res.textSkipped + " text change(s) not saved: no track-update call." : "");
+  if (fresh) { openEditor(fresh); E.msg = note; render(); }
+  else { E.busy = false; E.msg = note; render(); }
+}
+
+async function copyEditorJson() {
+  var d = editorDiff(), patch = {};
+  Object.keys(d.text).forEach(function (k) { patch[k] = d.text[k].value; });
+  if (d.cover) patch.cover_url = d.cover.value;
+  if (!Object.keys(patch).length) { E.msg = "Nothing changed yet."; render(); return; }
+  try { await navigator.clipboard.writeText(JSON.stringify({ id: E.local.id, title: E.local.title, patch: patch }, null, 2)); E.msg = "Copied changes as JSON."; }
+  catch (_) { E.msg = "Could not copy to the clipboard."; }
+  render();
+}
+
+function viewEditor() {
+  var canText = !!hostUpdate(), d = editorDiff(), p = E.proposal;
+  var coverInput = h("input", { class: "mf-in" + (d.cover ? " chg" : ""), type: "url", placeholder: "https://… image URL", value: E.cover || "", "aria-label": "Cover URL" });
+  var saveBtn = h("button", { class: "mf-btn mf-primary", onclick: saveEditor });
+  var errLine = h("div", { class: "mf-note mf-err" });
+  function refreshSave() {
+    var now = editorDiff(), n = Object.keys(now.text).length + (now.cover ? 1 : 0);
+    saveBtn.textContent = n ? "Save " + n + " change" + (n === 1 ? "" : "s") : "Save";
+    saveBtn.disabled = E.busy || !n || (!canText && !now.cover);
+    errLine.textContent = E.err || now.error || "";
+  }
+  coverInput.addEventListener("input", function () {
+    E.cover = coverInput.value;
+    coverInput.classList.toggle("chg", String(E.cover).trim() !== "" && String(E.cover).trim() !== E.local.cover);
+    refreshSave();
+  });
+  var fields = h("div", { class: "mf-grid" }, EDIT_FIELDS.map(function (k) {
+    var input = h("input", { class: "mf-in", type: NUMERIC[k] ? "number" : "text", inputmode: NUMERIC[k] ? "numeric" : null, value: E.vals[k], "aria-label": LABELS[k], min: NUMERIC[k] ? 0 : null });
+    var was = h("div", { class: "mf-was" });
+    function mark() {
+      var cur = String(E.vals[k]).trim(), changed = cur !== "" && cur !== origString(k);
+      input.classList.toggle("chg", changed);
+      was.textContent = changed && origString(k) ? "was: " + origString(k) : "";
+    }
+    input.addEventListener("input", function () { E.vals[k] = input.value; mark(); refreshSave(); });
+    mark();
+    var sugg = [];
+    if (p && p.fields[k]) {
+      p.fields[k].options.forEach(function (o) {
+        if (String(o.value) === String(E.vals[k])) return;
+        sugg.push(h("button", { class: "mf-sugg", title: "Use this value", text: SOURCES[o.src].label + ": " + o.value,
+          onclick: function () { E.vals[k] = String(o.value); render(); } }));
+      });
+    }
+    return h("div", { class: "mf-fld" }, [h("label", { text: LABELS[k] }), input, was, h("div", {}, sugg)]);
+  }));
+  var coverOpts = null;
+  if (p && p.fields.cover) {
+    coverOpts = h("div", { class: "mf-opts" }, p.fields.cover.options.map(function (o) {
+      return h("button", { class: "mf-opt" + (o.value === E.cover ? " sel" : ""), title: "Use this cover",
+        onclick: function () { E.cover = o.value; render(); } }, [thumb(o.value), h("span", { text: SOURCES[o.src].label })]);
+    }));
+  }
+  var cands = p ? p.cands.slice().sort(function (a, b) { return b.score - a.score; }).map(function (c) {
+    return SOURCES[c.source].label + " · " + c.title + " — " + c.artist + (c.album ? " · " + c.album : "") + " (" + Math.round(c.score * 100) + "%)";
+  }) : [];
+  var newCover = String(E.cover || "").trim() !== E.local.cover && displayable(E.cover);
+  var nodes = [
+    h("div", { class: "mf-bar" }, [
+      h("button", { class: "mf-btn", text: "← Library", onclick: closeEditor }),
+      h("div", { class: "mf-meta mf-grow" }, [h("div", { class: "mf-title", text: E.local.title || "(untitled)" }), h("div", { class: "mf-sub", text: E.local.artist })]),
+      h("button", { class: "mf-btn", text: E.busy ? "Working…" : "Find matches", disabled: E.busy, onclick: findForEditor })
+    ]),
+    !canText ? h("div", { class: "mf-banner", text: "This Audion build has no track-update call, so only the cover can be saved. You can still edit the text fields and copy the result as JSON." }) : null,
+    h("div", { class: "mf-edit-top" }, [
+      h("div", { class: "mf-edit-art" }, [thumb(E.local.cover), newCover ? thumb(E.cover) : null]),
+      h("div", { class: "mf-grow" }, [h("div", { class: "mf-fld" }, [h("label", { text: "Cover URL" }), coverInput]), coverOpts])
+    ]),
+    fields,
+    E.msg ? h("div", { class: "mf-note " + (/failed|Could not/.test(E.msg) ? "mf-err" : "mf-ok"), text: E.msg }) : null,
+    cands.length ? h("div", { class: "mf-sub", style: "white-space:pre-line;padding-top:8px", text: cands.join("\n") }) : null,
+    errLine,
+    h("div", { class: "mf-bar mf-sticky", style: "top:auto;bottom:0" }, [
+      saveBtn,
+      h("button", { class: "mf-btn", text: "Revert", onclick: function () { openEditor(E.track); } }),
+      h("button", { class: "mf-btn mf-ghost", text: "Copy as JSON", onclick: copyEditorJson })
+    ])
+  ];
+  refreshSave();
+  return nodes;
+}
+
+// ---------------------------------------------------------------- bulk override
+var BULK = { artist: { on: false, v: "" }, album: { on: false, v: "" }, genre: { on: false, v: "" }, year: { on: false, v: "" }, cover: { on: false, v: "" }, msg: "" };
+
+function viewBulk() {
+  var sel = selectedTracks(), canText = !!hostUpdate();
+  if (!sel.length) { L.bulk = false; return viewLibrary(); }
+  var rows = ["artist", "album", "genre", "year", "cover"].map(function (k) {
+    var input = h("input", { class: "mf-in", type: k === "year" ? "number" : k === "cover" ? "url" : "text", value: BULK[k].v, placeholder: k === "cover" ? "https://… image URL" : "New " + k, disabled: !BULK[k].on });
+    input.addEventListener("input", function () { BULK[k].v = input.value; });
+    var cb = h("input", { type: "checkbox", class: "mf-check", checked: BULK[k].on, "aria-label": "Set " + k });
+    cb.addEventListener("change", function () { BULK[k].on = cb.checked; input.disabled = !cb.checked; if (cb.checked) input.focus(); });
+    return h("div", { class: "mf-f", style: "grid-template-columns:auto 80px 1fr" }, [cb, h("span", { class: "mf-sub", text: k === "cover" ? "Cover URL" : LABELS[k] }), input]);
+  });
+  return [
+    h("div", { class: "mf-bar" }, [h("button", { class: "mf-btn", text: "← Library", onclick: function () { L.bulk = false; render(); } }),
+      h("b", { class: "mf-grow", text: "Override " + sel.length + " selected track" + (sel.length === 1 ? "" : "s") })]),
+    h("div", { class: "mf-note", text: "Tick the fields to set. Every selected track gets the same value, which suits an album's artist, genre, year or cover. Unticked fields are left alone." }),
+    !canText ? h("div", { class: "mf-banner", text: "No track-update call in this Audion build, so only the cover can be applied." }) : null,
+    h("div", {}, rows),
+    BULK.msg ? h("div", { class: "mf-note " + (/failed|Enter|must|already/.test(BULK.msg) ? "mf-err" : "mf-ok"), text: BULK.msg }) : null,
+    h("div", { class: "mf-bar" }, [h("button", { class: "mf-btn mf-primary", text: "Apply to " + sel.length + " track" + (sel.length === 1 ? "" : "s"), onclick: applyBulk })])
+  ];
+}
+
+async function applyBulk() {
+  var sel = selectedTracks(), text = {}, coverUrl = "";
+  ["artist", "album", "genre", "year"].forEach(function (k) {
+    if (!BULK[k].on) return;
+    var raw = String(BULK[k].v).trim();
+    if (raw) text[k] = raw;
+  });
+  if (text.year && (!/^\d{4}$/.test(text.year) || Number(text.year) < 1000)) { BULK.msg = "Year must be four digits."; render(); return; }
+  if (BULK.cover.on) {
+    coverUrl = String(BULK.cover.v).trim();
+    if (coverUrl && !isUrl(coverUrl)) { BULK.msg = "Cover must be an http(s) image URL."; render(); return; }
+  }
+  var keys = Object.keys(text);
+  if (!keys.length && !coverUrl) { BULK.msg = "Enter a value for at least one ticked field."; render(); return; }
+  var items = sel.map(function (t) {
+    var l = readLocal(t), it = { id: l.id, title: l.title, cover: null, text: {} };
+    keys.forEach(function (k) {
+      var value = NUMERIC[k] ? Number(text[k]) : text[k];
+      if (String(l[k] || "") !== String(value)) it.text[k] = { value: value, current: l[k] || (NUMERIC[k] ? 0 : "") };
+    });
+    if (coverUrl && coverUrl !== l.cover) it.cover = { value: coverUrl, current: l.cover };
+    return it;
+  }).filter(function (it) { return it.cover || Object.keys(it.text).length; });
+  if (!items.length) { BULK.msg = "Those values are already set on every selected track."; render(); return; }
+  BULK.msg = "Applying…"; render();
+  var res = await commit(items, "bulk");
+  await reloadAfterWrite();
+  BULK.msg = "Updated " + res.tracks + " track" + (res.tracks === 1 ? "" : "s") + " (" + res.covers + " cover" + (res.covers === 1 ? "" : "s") + ", " + res.texts + " text field" + (res.texts === 1 ? "" : "s") + ")." +
+    (res.textSkipped ? " " + res.textSkipped + " text change(s) skipped: no track-update call." : "") + (res.failed ? " " + res.failed + " failed, see the console." : "") + " Undo is in History.";
+  render();
+}
+
+// ---------------------------------------------------------------- auto-fix: setup and scan
 var SCOPES = [["current", "Current track"], ["nocover", "Tracks without a cover"], ["missing", "Tracks missing cover, album, genre or year"], ["all", "Whole library"]];
 var COUNTRIES = ["US", "KR", "JP", "ID", "GB", "DE", "FR", "BR", "MX", "IN", "AU", "CA"];
 
 function viewSetup() {
   var canText = !!hostUpdate();
-  var start = h("button", { class: "mf-btn mf-primary", text: "Find matches", onclick: startScan });
   return [
+    h("div", { class: "mf-note", text: "Looks up matches for many tracks at once and shows a review before anything changes. To fix specific tracks, select them in Library and press Auto-fix." }),
     h("div", { class: "mf-sec", text: "Which tracks" }),
     h("div", { class: "mf-line" }, [select(SCOPES, CFG.scope, function (v) { CFG.scope = v; saveSettings(); render(); })]),
     CFG.scope === "current" ? null : h("div", { class: "mf-line" }, [
@@ -1282,23 +1670,21 @@ function viewSetup() {
       select(COUNTRIES.map(function (c) { return [c, c]; }), CFG.country, function (v) { CFG.country = v; saveSettings(); })
     ]),
     h("div", { class: "mf-sec", text: "Writing changes" }),
-    h("div", { class: "mf-note", text: canText
-      ? "Covers and text fields can be applied."
-      : "This Audion build has no track-update call, so only covers can be applied. Text suggestions can still be reviewed and copied." }),
+    h("div", { class: "mf-note", text: canText ? "Covers and text fields can be applied." : "This Audion build has no track-update call, so only covers can be applied. Text suggestions can still be reviewed and copied." }),
     h("div", { class: "mf-line" }, [check("Also write tags into the audio files", CFG.writeTags, function (v) { CFG.writeTags = v; saveSettings(); }, !canText)]),
-    h("div", { class: "mf-bar" }, [start]),
+    h("div", { class: "mf-bar" }, [h("button", { class: "mf-btn mf-primary", text: "Find matches", onclick: function () { startScan(); } })]),
     S.msg ? h("div", { class: "mf-note mf-err", text: S.msg }) : null
   ];
 }
 
-// ---- scan
-async function startScan() {
+async function startScan(tracksOverride) {
   S.msg = "";
   var tracks;
-  try { tracks = await pickTracks(CFG.scope, CFG.limit); }
-  catch (error) { S.msg = "Could not read your library: " + (error && error.message || error); render(); return; }
-  if (!tracks.length) { S.msg = CFG.scope === "current" ? "Nothing is playing." : "No tracks match that scope."; render(); return; }
-  if (!CFG.itunes && !CFG.deezer && CFG.melon === "off") { S.msg = "Turn on at least one source."; render(); return; }
+  try { tracks = tracksOverride && tracksOverride.length ? tracksOverride.filter(Boolean) : await pickTracks(CFG.scope, CFG.limit); }
+  catch (error) { S.tab = "fix"; S.view = "setup"; S.msg = "Could not read your library: " + (error && error.message || error); render(); return; }
+  S.tab = "fix";
+  if (!tracks.length) { S.view = "setup"; S.msg = CFG.scope === "current" ? "Nothing is playing." : "No tracks match that scope."; render(); return; }
+  if (!CFG.itunes && !CFG.deezer && CFG.melon === "off") { S.view = "setup"; S.msg = "Turn on at least one source."; render(); return; }
   S.results = [];
   S.scan = { done: 0, total: tracks.length, cancel: false, current: "" };
   S.view = "scan";
@@ -1331,15 +1717,14 @@ function viewScan() {
   return [
     h("div", { class: "mf-sec", text: "Looking up matches" }),
     h("div", { class: "mf-prog" }, [h("i")]),
-    h("div", { class: "mf-note", "data-scan": "1" }, [h("span", { "data-scan-text": "1", style: "white-space:pre-line" })]),
+    h("div", { class: "mf-note" }, [h("span", { "data-scan-text": "1", style: "white-space:pre-line" })]),
     h("div", { class: "mf-bar" }, [h("button", { class: "mf-btn", text: "Stop and review what I have", onclick: function () { S.scan.cancel = true; } })])
   ];
 }
 
-// ---- results
+// ---------------------------------------------------------------- auto-fix: results
 function changeCount() {
-  var n = 0, tracks = 0;
-  var canText = !!hostUpdate();
+  var n = 0, tracks = 0, canText = !!hostUpdate();
   collectChecked(S.results).forEach(function (w) {
     var usable = w.fields.filter(function (k) { return k === "cover" || canText; });
     if (usable.length) { n += usable.length; tracks++; }
@@ -1368,14 +1753,18 @@ function viewResults() {
     disabled: !count.fields, onclick: doApply
   });
   var nodes = [
-    h("div", { class: "mf-note", text: found.length + " track" + (found.length === 1 ? "" : "s") + " with suggestions · " + fine + " already fine · " + none + " without a confident match" }),
-    h("div", { class: "mf-bar" }, [
-      h("button", { class: "mf-btn", text: "Tick all fills", onclick: function () { setAll(function (p, f) { return f.state === "fill" && p.conf >= MIN_AUTO && (f.key === "cover" || canText); }); } }),
-      h("button", { class: "mf-btn", text: "Tick all covers", onclick: function () { setAll(function (p, f) { return f.key === "cover"; }); } }),
-      h("button", { class: "mf-btn", text: "Clear", onclick: function () { setAll(function () { return false; }); } }),
-      h("button", { class: "mf-btn", text: "Copy text changes", onclick: copyText })
+    h("div", { class: "mf-sticky" }, [
+      h("div", { class: "mf-note", style: "padding-top:0", text: found.length + " track" + (found.length === 1 ? "" : "s") + " with suggestions · " + fine + " already fine · " + none + " without a confident match" }),
+      h("div", { class: "mf-bar", style: "margin:0 0 4px" }, [
+        h("button", { class: "mf-btn", text: "Tick all fills", onclick: function () { setAll(function (p, f) { return f.state === "fill" && p.conf >= MIN_AUTO && (f.key === "cover" || canText); }); } }),
+        h("button", { class: "mf-btn", text: "Tick all covers", onclick: function () { setAll(function (p, f) { return f.key === "cover"; }); } }),
+        h("button", { class: "mf-btn mf-ghost", text: "Clear", onclick: function () { setAll(function () { return false; }); } }),
+        h("button", { class: "mf-btn mf-ghost", text: "Copy text changes", onclick: copyText }),
+        h("span", { class: "mf-grow" }),
+        h("button", { class: "mf-btn mf-ghost", text: "New search", onclick: function () { S.view = "setup"; render(); } }),
+        apply
+      ])
     ]),
-    h("div", { class: "mf-bar" }, [apply, h("button", { class: "mf-btn", text: "New search", onclick: function () { S.view = "setup"; render(); } })]),
     S.msg ? h("div", { class: "mf-note " + (/failed|Could not/.test(S.msg) ? "mf-err" : "mf-ok"), text: S.msg }) : null
   ];
   if (!found.length) nodes.push(h("div", { class: "mf-note", text: "Nothing to fix in this batch." }));
@@ -1384,29 +1773,21 @@ function viewResults() {
 }
 
 function rowView(p, canText) {
-  var keys = Object.keys(p.fields);
-  var firstCover = p.fields.cover;
+  var keys = Object.keys(p.fields), firstCover = p.fields.cover;
   var allOn = keys.every(function (k) { return p.fields[k].checked || p.fields[k].done; });
-  var master = h("input", { type: "checkbox", checked: allOn });
+  var master = h("input", { type: "checkbox", class: "mf-check", checked: allOn });
   master.addEventListener("click", function (e) { e.stopPropagation(); });
   master.addEventListener("change", function () {
-    keys.forEach(function (k) {
-      var f = p.fields[k];
-      if (!f.done && (k === "cover" || canText)) f.checked = master.checked;
-    });
+    keys.forEach(function (k) { var f = p.fields[k]; if (!f.done && (k === "cover" || canText)) f.checked = master.checked; });
     render();
   });
-  var summary = keys.map(function (k) { return LABELS[k]; }).join(" · ");
   var head = h("div", { class: "mf-rowhead", onclick: function () { p.open = !p.open; render(); } }, [
-    master,
-    thumb(p.local.cover),
-    firstCover ? thumb(firstCover.value) : null,
+    master, thumb(p.local.cover), firstCover ? thumb(firstCover.value) : null,
     h("div", { class: "mf-meta" }, [
       h("div", { class: "mf-title", text: p.local.title }),
-      h("div", { class: "mf-sub", text: [p.local.artist, summary].filter(Boolean).join(" · ") })
+      h("div", { class: "mf-sub", text: [p.local.artist, keys.map(function (k) { return LABELS[k]; }).join(" · ")].filter(Boolean).join(" · ") })
     ]),
-    confChip(p.conf),
-    h("span", { text: p.open ? "▾" : "▸" })
+    confChip(p.conf), h("span", { text: p.open ? "▾" : "▸" })
   ]);
   var row = h("div", { class: "mf-row" }, [head]);
   if (p.open) row.appendChild(detailView(p, canText));
@@ -1419,7 +1800,7 @@ function detailView(p, canText) {
     var f = p.fields[k];
     if (!f) return;
     var locked = f.done || (k !== "cover" && !canText);
-    var cb = h("input", { type: "checkbox", checked: !!f.checked, disabled: locked });
+    var cb = h("input", { type: "checkbox", class: "mf-check", checked: !!f.checked, disabled: locked });
     cb.addEventListener("change", function () { f.checked = cb.checked; render(); });
     var valueNode;
     if (k === "cover") {
@@ -1441,9 +1822,8 @@ function detailView(p, canText) {
     if (k === "cover" && !f.done) {
       var opts = h("div", { class: "mf-opts" });
       f.options.forEach(function (o) {
-        var b = h("button", { class: "mf-opt" + (o.value === f.value ? " sel" : ""), title: SOURCES[o.src].label,
-          onclick: function () { f.value = o.value; f.src = o.src; render(); } }, [thumb(o.value), h("span", { text: SOURCES[o.src].label })]);
-        opts.appendChild(b);
+        opts.appendChild(h("button", { class: "mf-opt" + (o.value === f.value ? " sel" : ""), title: SOURCES[o.src].label,
+          onclick: function () { f.value = o.value; f.src = o.src; render(); } }, [thumb(o.value), h("span", { text: SOURCES[o.src].label })]));
       });
       box.appendChild(opts);
     }
@@ -1466,8 +1846,7 @@ async function doApply() {
     Object.keys(p.fields).forEach(function (k) {
       var f = p.fields[k];
       if (!f.checked) return;
-      var textSkipped = k !== "cover" && !hostUpdate();
-      if (!textSkipped) { f.done = true; f.checked = false; }
+      if (!(k !== "cover" && !hostUpdate())) { f.done = true; f.checked = false; }
     });
   });
   var parts = [];
@@ -1476,6 +1855,7 @@ async function doApply() {
   S.msg = (parts.length ? "Applied " + parts.join(" and ") + ". " : "Nothing applied. ") +
     (res.textSkipped ? res.textSkipped + " text change(s) skipped: no track-update call. " : "") +
     (res.failed ? res.failed + " track(s) failed, see the console. " : "") + (parts.length ? "You can undo it from History." : "");
+  await reloadAfterWrite();
   render();
 }
 
@@ -1483,50 +1863,49 @@ async function copyText() {
   var out = [];
   S.results.forEach(function (p) {
     var patch = {};
-    Object.keys(p.fields).forEach(function (k) {
-      if (k !== "cover" && p.fields[k].checked) patch[k] = p.fields[k].value;
-    });
+    Object.keys(p.fields).forEach(function (k) { if (k !== "cover" && p.fields[k].checked) patch[k] = p.fields[k].value; });
     if (Object.keys(patch).length) out.push({ id: p.local.id, title: p.local.title, patch: patch });
   });
   if (!out.length) { S.msg = "Tick some text fields first."; render(); return; }
-  try {
-    await navigator.clipboard.writeText(JSON.stringify(out, null, 2));
-    S.msg = "Copied " + out.length + " track change(s) as JSON.";
-  } catch (_) { S.msg = "Could not copy to the clipboard."; }
+  try { await navigator.clipboard.writeText(JSON.stringify(out, null, 2)); S.msg = "Copied " + out.length + " track change(s) as JSON."; }
+  catch (_) { S.msg = "Could not copy to the clipboard."; }
   render();
 }
 
-// ---- history
+// ---------------------------------------------------------------- history
+var SOURCE_LABEL = { auto: "Auto-fix", manual: "Manual edit", bulk: "Bulk override" };
+
 function viewHistory() {
   var nodes = [h("div", { class: "mf-sec", text: "Recent changes" })];
   if (!S.history.length) nodes.push(h("div", { class: "mf-note", text: "Nothing applied yet. Cover undo only works when the old cover was a web URL." }));
   S.history.forEach(function (b) {
     var fields = b.items.reduce(function (n, i) { return n + i.applied.length; }, 0);
-    nodes.push(h("div", { class: "mf-line mf-row", style: "padding:6px" }, [
+    nodes.push(h("div", { class: "mf-row" }, [h("div", { class: "mf-rowhead", style: "cursor:default" }, [
       h("div", { class: "mf-meta" }, [
-        h("div", { class: "mf-title", text: new Date(b.when).toLocaleString() }),
-        h("div", { class: "mf-sub", text: b.items.length + " tracks · " + fields + " fields" })
+        h("div", { class: "mf-title", text: (SOURCE_LABEL[b.source] || "Change") + " · " + new Date(b.when).toLocaleString() }),
+        h("div", { class: "mf-sub", text: b.items.length + " track" + (b.items.length === 1 ? "" : "s") + " · " + fields + " field" + (fields === 1 ? "" : "s") })
       ]),
       h("button", { class: "mf-btn", text: "Undo", onclick: async function (e) {
         e.currentTarget.disabled = true;
         var r = await undoBatch(b.id);
         S.history = await loadHistory();
+        await reloadAfterWrite();
         S.msg = "Restored " + r.restored + ", skipped " + r.skipped + (r.failed ? ", failed " + r.failed : "") + ".";
         render();
       } })
-    ]));
+    ])]));
   });
   if (S.msg) nodes.push(h("div", { class: "mf-note", text: S.msg }));
   return nodes;
 }
 
-// ---- panel lifecycle
+// ---------------------------------------------------------------- panel lifecycle
 async function openPanel() {
   if (!ui.root) return;
   ui.overlay.classList.add("open");
   ui.root.classList.add("open");
   S.history = await loadHistory();
-  render();
+  if (L.tracks == null) refreshLibrary(); else render();
 }
 
 function closePanel() {
@@ -1545,10 +1924,9 @@ function mount() {
     style.textContent = CSS;
     document.head.appendChild(style);
   }
-  ui.tabs = h("div", { class: "mf-tabs", role: "tablist" }, [
-    h("button", { class: "mf-tab", role: "tab", "data-tab": "fix", text: "Fix", onclick: function () { S.msg = ""; S.view = S.results.length && S.view !== "setup" ? "results" : "setup"; render(); } }),
-    h("button", { class: "mf-tab", role: "tab", "data-tab": "history", text: "History", onclick: async function () { S.msg = ""; S.history = await loadHistory(); S.view = "history"; render(); } })
-  ]);
+  ui.tabs = h("div", { class: "mf-tabs", role: "tablist" }, [["library", "Library"], ["fix", "Auto-fix"], ["history", "History"]].map(function (t) {
+    return h("button", { class: "mf-tab", role: "tab", "data-tab": t[0], text: t[1], onclick: function () { goTab(t[0]); } });
+  }));
   ui.body = h("div", { class: "mf-body" });
   ui.overlay = h("div", { class: "mf-overlay", onclick: closePanel });
   ui.root = h("div", { class: "mf-root", role: "dialog", "aria-label": "Metadata Fixer" }, [
@@ -1576,7 +1954,9 @@ function unmount() {
   var style = document.getElementById(STYLE_ID);
   if (style) style.remove();
   ui.root = ui.overlay = ui.button = ui.body = ui.tabs = null;
-  S.results = []; S.view = "setup"; S.msg = "";
+  S.results = []; S.view = "setup"; S.tab = "library"; S.msg = "";
+  L.tracks = null; L.sel = {}; L.edit = null; L.bulk = false; E = null;
+  libRefs = { list: null, count: null, bulk: null, filtered: [] };
   SEARCH_CACHE = {}; FEED_CACHE = {}; TRACK_CACHE = {}; ALBUM_CACHE = {};
 }
 
@@ -1596,8 +1976,10 @@ if (typeof Audion !== "undefined" && Audion.register) {
 }
 
 MetadataFixer.__test = {
-  CFG: CFG, S: S, analyze: analyze, readLocal: readLocal, scoreCand: scoreCand, pickTracks: pickTracks,
-  applyChecked: applyChecked, undoBatch: undoBatch, loadHistory: loadHistory, startScan: startScan,
-  openPanel: openPanel, titleSim: titleSim, artistSim: artistSim, hasUpdate: function () { return !!hostUpdate(); }
+  CFG: CFG, S: S, L: L, BULK: BULK, analyze: analyze, readLocal: readLocal, scoreCand: scoreCand, pickTracks: pickTracks,
+  applyChecked: applyChecked, commit: commit, undoBatch: undoBatch, loadHistory: loadHistory, startScan: startScan,
+  openPanel: openPanel, openEditor: openEditor, saveEditor: saveEditor, editorDiff: editorDiff, applyBulk: applyBulk,
+  getE: function () { return E; }, filteredTracks: filteredTracks, titleSim: titleSim, artistSim: artistSim,
+  hasUpdate: function () { return !!hostUpdate(); }
 };
 })();
