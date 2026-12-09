@@ -1,7 +1,7 @@
 {
   "name": "Metadata Fixer",
   "safe_name": "metadata-fixer",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "author": "custom",
   "description": "Review-first metadata fixer. Matches library tracks against iTunes, Deezer and Melon, then fixes covers (and text fields when Audion exposes a track-update call). Nothing is applied until you tick it, and changes can be undone from History.",
   "type": "js",
