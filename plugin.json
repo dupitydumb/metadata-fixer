@@ -15,7 +15,7 @@
     "storage:local"
   ],
   "cross_plugin_access": [],
-  "icon": "tag-editoro.png"
+  "icon": "tag-editoro.png",
   "ui_slots": ["playerbar:menu"],
   "category": "metadata",
   "provides": ["metadata"],
