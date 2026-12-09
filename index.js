@@ -488,7 +488,12 @@ async function httpGet(url, headers) {
     else if (typeof response.json === "function") body = JSON.stringify(await response.json());
     else body = String(response.body || "");
   }
-  return { ok: !!ok, status: status, body: body };
+  var retryAfter = 0;
+  try {
+    var ra = response && response.headers && typeof response.headers.get === "function" ? response.headers.get("retry-after") : "";
+    retryAfter = ra ? (Number(ra) > 0 ? Number(ra) * 1000 : 0) : 0;
+  } catch (_) {}
+  return { ok: !!ok, status: status, body: body, retryAfter: retryAfter };
 }
 
 async function fetchHtml(url) {
@@ -682,8 +687,8 @@ async function chartTracks(key) {
 
 
 // ---------------------------------------------------------------- settings and storage
-var DEFAULTS = { itunes: true, deezer: true, melon: "auto", country: "US", writeTags: false, limit: 40, scope: "missing" };
-var CFG = Object.assign({ gaps: { itunes: 2500, deezer: 150, melon: 400 } }, DEFAULTS);
+var DEFAULTS = { itunes: true, deezer: true, melon: "auto", country: "US", writeTags: false, limit: 40, scope: "missing", strategy: "fast" };
+var CFG = Object.assign({ gaps: { itunes: 2500, deezer: 150, melon: 400 }, backoffMs: 4000, concurrency: 4 }, DEFAULTS);
 var MIN_USE = 0.72;     // a candidate below this is never used for any field
 var MIN_AUTO = 0.8;     // fills are pre-ticked only at or above this confidence
 
@@ -828,49 +833,102 @@ function readLocal(t) {
 
 function isExternal(t) { return !!(t && t.source_type && t.external_id); }
 
-// ---------------------------------------------------------------- request pacing
-var gateTail = {}, lastAt = {};
+// ---------------------------------------------------------------- request pacing, cooldown, circuit breaker
+var LIM = {};
+var NOTES = {};
 function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
 
+function limiter(key) {
+  if (!LIM[key]) LIM[key] = { gap: CFG.gaps[key] || 0, base: CFG.gaps[key] || 0, ok: 0, fails: 0, until: 0, last: 0, tail: Promise.resolve(), disabled: false };
+  return LIM[key];
+}
+
+function resetLimiters() { LIM = {}; NOTES = {}; }
+function isPaused(key) { return !!(LIM[key] && LIM[key].disabled); }
+
+// Serialises requests per host and honours cooldowns set by rate-limit responses.
 function gate(key) {
-  var gap = CFG.gaps[key] || 0;
-  var prev = gateTail[key] || Promise.resolve();
-  var mine = prev.then(async function () {
-    var wait = Math.max(0, (lastAt[key] || 0) + gap - Date.now());
+  var L = limiter(key);
+  var mine = L.tail.then(async function () {
+    var wait = Math.max(L.until - Date.now(), L.last + L.gap - Date.now(), 0);
     if (wait) await sleep(wait);
-    lastAt[key] = Date.now();
+    L.last = Date.now();
   });
-  gateTail[key] = mine.catch(function () {});
+  L.tail = mine.catch(function () {});
   return mine;
 }
 
+function rateLimited(key, retryAfterMs) {
+  var L = limiter(key);
+  L.fails++;
+  L.ok = 0;
+  L.gap = Math.min(Math.max(L.gap, 500) * 1.5, 15000);
+  var wait = retryAfterMs || Math.min(60000, CFG.backoffMs * Math.pow(2, L.fails - 1));
+  L.until = Date.now() + wait;
+  if (L.fails >= 3) { L.disabled = true; NOTES[key] = "paused after repeated rate limits"; }
+  else NOTES[key] = "rate limited, cooling down";
+}
+
+function requestOk(key) {
+  var L = limiter(key);
+  L.fails = 0;
+  if (++L.ok >= 10 && L.gap > L.base) { L.gap = Math.max(L.base, L.gap * 0.85); L.ok = 0; }
+  if (!L.disabled) delete NOTES[key];
+}
+
+// Short text for the progress line: which sources are cooling down or paused.
+function limiterStatus() {
+  var out = [];
+  Object.keys(LIM).forEach(function (key) {
+    var L = LIM[key], label = SOURCES[key] ? SOURCES[key].label : key;
+    if (L.disabled) out.push(label + " paused (rate limited)");
+    else if (L.until > Date.now()) out.push(label + " cooling down " + Math.ceil((L.until - Date.now()) / 1000) + "s");
+  });
+  return out.join(" · ");
+}
+
+function pausedSources() {
+  return Object.keys(LIM).filter(function (k) { return LIM[k].disabled; }).map(function (k) { return SOURCES[k] ? SOURCES[k].label : k; });
+}
+
 async function getJson(url, key) {
-  for (var attempt = 0; attempt < 2; attempt++) {
+  for (var attempt = 0; attempt < 4; attempt++) {
+    if (isPaused(key)) throw new Error(key + " paused after repeated rate limits");
     await gate(key);
     var r = await httpGet(url, { "Accept": "application/json" });
-    if (r.status === 429 && attempt === 0) { await sleep(3000); continue; }
+    if (r.status === 429 || r.status === 503 || (r.status === 403 && key === "itunes")) {
+      rateLimited(key, r.retryAfter);
+      continue;
+    }
     if (!r.ok) throw new Error(key + " HTTP " + (r.status || "no response"));
     var data = JSON.parse(r.body || "{}");
-    if (data && data.error) throw new Error(key + ": " + (data.error.message || data.error.type || "error"));
+    if (data && data.error) {
+      var quota = data.error.code === 4 || /quota|limit/i.test(String(data.error.message || ""));
+      if (quota) { rateLimited(key, 0); continue; }
+      throw new Error(key + ": " + (data.error.message || data.error.type || "error"));
+    }
+    requestOk(key);
     return data;
   }
   throw new Error(key + " rate limited");
 }
 
 // ---------------------------------------------------------------- sources
+function mapItunes(r) {
+  return {
+    source: "itunes", id: String(r.trackId), title: r.trackName, artist: r.artistName, album: r.collectionName || "",
+    album_artist: r.collectionArtistName || r.artistName, duration: (r.trackTimeMillis || 0) / 1000,
+    cover: r.artworkUrl100 ? r.artworkUrl100.replace(/\/\d+x\d+(?:bb)?\.(jpg|png)$/i, "/1200x1200bb.$1") : "",
+    genre: r.primaryGenreName || "", release_date: String(r.releaseDate || "").slice(0, 10),
+    track_number: r.trackNumber || 0, disc_number: r.discNumber || 0
+  };
+}
+
 async function searchItunes(local) {
   var url = "https://itunes.apple.com/search?media=music&entity=song&limit=10&country=" + encodeURIComponent(CFG.country) +
     "&term=" + encodeURIComponent((local.title + " " + (isBlank(local.artist) ? "" : local.artist)).trim());
   var data = await getJson(url, "itunes");
-  return (data.results || []).filter(function (r) { return r.trackName; }).map(function (r) {
-    return {
-      source: "itunes", id: String(r.trackId), title: r.trackName, artist: r.artistName, album: r.collectionName || "",
-      album_artist: r.collectionArtistName || r.artistName, duration: (r.trackTimeMillis || 0) / 1000,
-      cover: r.artworkUrl100 ? r.artworkUrl100.replace(/\/\d+x\d+(?:bb)?\.(jpg|png)$/i, "/1200x1200bb.$1") : "",
-      genre: r.primaryGenreName || "", release_date: String(r.releaseDate || "").slice(0, 10),
-      track_number: r.trackNumber || 0, disc_number: r.discNumber || 0
-    };
-  });
+  return (data.results || []).filter(function (r) { return r.trackName; }).map(mapItunes);
 }
 
 async function searchDeezer(local) {
@@ -934,22 +992,68 @@ async function detailMelon(c) {
   }
 }
 
+// One lookup per album returns the whole tracklist, so every track of that album is matched locally
+// with no further requests.
+function pickAlbum(results, titleOf, artistOf, album, artist) {
+  var best = null;
+  results.forEach(function (r) {
+    var score = 0.6 * titleSim(album, titleOf(r)) + 0.4 * (artist ? artistSim(artist, artistOf(r)) : 0.5);
+    if (!best || score > best.score) best = { r: r, score: score };
+  });
+  return best && best.score >= 0.7 ? best.r : null;
+}
+
+async function albumDeezer(album, artist) {
+  function url(q) { return "https://api.deezer.com/search/album?limit=5&q=" + encodeURIComponent(q); }
+  var res = (await getJson(url((artist ? 'artist:"' + artist + '" ' : "") + 'album:"' + album + '"'), "deezer")).data || [];
+  if (!res.length) res = (await getJson(url((album + " " + artist).trim()), "deezer")).data || [];
+  var hit = pickAlbum(res, function (r) { return r.title; }, function (r) { return r.artist && r.artist.name; }, album, artist);
+  if (!hit) return [];
+  var al = await getJson("https://api.deezer.com/album/" + hit.id, "deezer");
+  var tracks = al.tracks && al.tracks.data || [];
+  if (!tracks.length || (al.nb_tracks && tracks.length < al.nb_tracks)) {
+    tracks = (await getJson("https://api.deezer.com/album/" + hit.id + "/tracks?limit=200", "deezer")).data || [];
+  }
+  var genre = al.genres && al.genres.data && al.genres.data[0] && al.genres.data[0].name || "";
+  return tracks.map(function (t) {
+    return { source: "deezer", id: String(t.id), title: t.title, artist: t.artist && t.artist.name || al.artist && al.artist.name || "",
+      album: al.title, album_id: hit.id, duration: t.duration || 0, cover: al.cover_xl || al.cover_big || "", genre: genre,
+      label: al.label || "", release_date: al.release_date || "", track_number: t.track_position || 0, disc_number: t.disk_number || 0,
+      album_artist: al.artist && al.artist.name || "", fromAlbum: true };
+  });
+}
+
+async function albumItunes(album, artist) {
+  var url = "https://itunes.apple.com/search?media=music&entity=album&limit=5&country=" + encodeURIComponent(CFG.country) +
+    "&term=" + encodeURIComponent((artist + " " + album).trim());
+  var res = (await getJson(url, "itunes")).results || [];
+  var hit = pickAlbum(res, function (r) { return r.collectionName; }, function (r) { return r.artistName; }, album, artist);
+  if (!hit) return [];
+  var look = await getJson("https://itunes.apple.com/lookup?entity=song&country=" + encodeURIComponent(CFG.country) + "&id=" + hit.collectionId, "itunes");
+  return (look.results || []).filter(function (r) { return r.trackName && r.wrapperType !== "collection"; }).map(function (r) {
+    var c = mapItunes(r);
+    c.fromAlbum = true;
+    return c;
+  });
+}
+
 var SOURCES = {
-  itunes: { label: "iTunes", search: searchItunes, detail: null },
-  deezer: { label: "Deezer", search: searchDeezer, detail: detailDeezer },
-  melon: { label: "Melon", search: searchMelonSource, detail: detailMelon }
+  itunes: { label: "iTunes", search: searchItunes, detail: null, album: albumItunes },
+  deezer: { label: "Deezer", search: searchDeezer, detail: detailDeezer, album: albumDeezer },
+  melon: { label: "Melon", search: searchMelonSource, detail: detailMelon, album: null }
 };
 
 function activeSources(local) {
   var keys = [];
-  if (CFG.itunes) keys.push("itunes");
   if (CFG.deezer) keys.push("deezer");
   var korean = hasHangul(local.title + local.artist + local.album);
   if (CFG.melon === "always" || (CFG.melon === "auto" && korean)) keys.push("melon");
+  if (CFG.itunes) keys.push("itunes");
   return keys;
 }
 
 var SEARCH_CACHE = {};
+var ALBUM_LISTS = {};
 
 // ---------------------------------------------------------------- matching and proposals
 var FIELDS = ["cover", "title", "artist", "album", "genre", "year", "track_number", "disc_number"];
@@ -1005,30 +1109,110 @@ function buildProposal(local, cands) {
     status: !usable.length ? "nomatch" : actionable ? "found" : "ok" };
 }
 
+// Detail requests (track and album pages) are only worth it when something we can fill is missing.
+function needsDetail(local) { return !local.genre || !local.year || !local.track_number; }
+
+var FAST_STOP = 0.88;
+
+async function bestFrom(key, local) {
+  var fromAlbum = ALBUM_LISTS[fullNorm(local.album)];
+  var list = fromAlbum && fromAlbum[key];
+  if (list && list.length) {
+    var scored = list.map(function (c) { var x = Object.assign({}, c); x.score = scoreCand(local, x); return x; })
+      .sort(function (a, b) { return b.score - a.score; });
+    if (scored[0].score >= MIN_USE) return scored[0];
+  }
+  if (isPaused(key)) return null;
+  var ck = key + "|" + fullNorm(local.title) + "|" + fullNorm(local.artist);
+  if (!SEARCH_CACHE[ck]) {
+    SEARCH_CACHE[ck] = SOURCES[key].search(local);
+    SEARCH_CACHE[ck].catch(function () { delete SEARCH_CACHE[ck]; });   // never cache a failure
+  }
+  var found = (await SEARCH_CACHE[ck]).map(function (c) { return Object.assign({}, c); });
+  found.forEach(function (c) { c.score = scoreCand(local, c); });
+  found.sort(function (a, b) { return b.score - a.score; });
+  var best = found[0];
+  if (!best || best.score < 0.6) return null;
+  if (SOURCES[key].detail && needsDetail(local)) {
+    try { await SOURCES[key].detail(best); } catch (error) { log.warn(key + " detail failed: " + (error && error.message || error)); }
+    best.score = scoreCand(local, best);
+  }
+  return best;
+}
+
 async function analyze(track) {
   var local = readLocal(track);
   if (!local.title) return { local: local, cands: [], conf: 0, fields: {}, status: "nomatch" };
-  var keys = activeSources(local);
-  var cands = [];
-  await Promise.all(keys.map(async function (key) {
-    try {
-      var ck = key + "|" + fullNorm(local.title) + "|" + fullNorm(local.artist);
-      if (!SEARCH_CACHE[ck]) SEARCH_CACHE[ck] = SOURCES[key].search(local);
-      var list = (await SEARCH_CACHE[ck]).map(function (c) { return Object.assign({}, c); });
-      list.forEach(function (c) { c.score = scoreCand(local, c); });
-      list.sort(function (a, b) { return b.score - a.score; });
-      var best = list[0];
-      if (!best || best.score < 0.6) return;
-      if (SOURCES[key].detail) {
-        try { await SOURCES[key].detail(best); } catch (error) { log.warn(key + " detail failed: " + (error && error.message || error)); }
-        best.score = scoreCand(local, best);
-      }
-      cands.push(best);
-    } catch (error) {
-      log.warn(key + " search failed: " + (error && error.message || error));
+  var keys = activeSources(local), cands = [];
+  async function one(key) {
+    try { return await bestFrom(key, local); }
+    catch (error) { log.warn(key + " search failed: " + (error && error.message || error)); return null; }
+  }
+  if (CFG.strategy === "fast") {
+    // Ask sources in order and stop at the first confident match.
+    for (var i = 0; i < keys.length; i++) {
+      var best = await one(keys[i]);
+      if (best) { cands.push(best); if (best.score >= FAST_STOP) break; }
     }
-  }));
+  } else {
+    (await Promise.all(keys.map(one))).forEach(function (b) { if (b) cands.push(b); });
+  }
   return buildProposal(local, cands);
+}
+
+// Group tracks by album and fetch each album's tracklist once.
+async function prefetchAlbums(tracks, onProgress) {
+  ALBUM_LISTS = {};
+  var groups = {};
+  tracks.forEach(function (t) {
+    var l = readLocal(t);
+    if (isBlank(l.album)) return;
+    var k = fullNorm(l.album);
+    (groups[k] = groups[k] || { album: l.album, locals: [] }).locals.push(l);
+  });
+  var keys = Object.keys(groups).filter(function (k) { return groups[k].locals.length >= 2; });
+  for (var i = 0; i < keys.length; i++) {
+    var g = groups[keys[i]], counts = {}, top = "", topN = 0;
+    g.locals.forEach(function (l) {
+      var a = fullNorm(l.artist);
+      if (!a) return;
+      counts[a] = (counts[a] || 0) + 1;
+      if (counts[a] > topN) { topN = counts[a]; top = l.artist; }
+    });
+    var artist = topN / g.locals.length >= 0.6 ? top : "";   // compilations: search by album name only
+    var lists = {};
+    if (onProgress) onProgress(i + 1, keys.length, g.album);
+    if (CFG.deezer && !isPaused("deezer")) {
+      try { lists.deezer = await SOURCES.deezer.album(g.album, artist); } catch (error) { log.warn("Deezer album lookup failed: " + (error && error.message || error)); }
+    }
+    var needItunes = CFG.itunes && !isPaused("itunes") && (CFG.strategy !== "fast" || !(lists.deezer && lists.deezer.length));
+    if (needItunes) {
+      try { lists.itunes = await SOURCES.itunes.album(g.album, artist); } catch (error) { log.warn("iTunes album lookup failed: " + (error && error.message || error)); }
+    }
+    ALBUM_LISTS[keys[i]] = lists;
+  }
+  return keys.length;
+}
+
+// Analyse tracks with a small worker pool. Requests to each host are still serialised by gate().
+async function analyzeAll(tracks, onDone, shouldStop) {
+  var out = new Array(tracks.length), next = 0, done = 0;
+  async function worker() {
+    while (next < tracks.length) {
+      if (shouldStop && shouldStop()) return;
+      var i = next++, p;
+      try { p = await analyze(tracks[i]); }
+      catch (error) { p = { local: readLocal(tracks[i]), cands: [], conf: 0, fields: {}, status: "error", error: String(error && error.message || error) }; }
+      out[i] = p;
+      done++;
+      if (onDone) onDone(done, tracks[i], out);
+    }
+  }
+  var n = Math.max(1, Math.min(CFG.concurrency || 4, tracks.length));
+  var workers = [];
+  for (var w = 0; w < n; w++) workers.push(worker());
+  await Promise.all(workers);
+  return out.filter(Boolean);
 }
 
 // ---------------------------------------------------------------- applying and undo
@@ -1666,6 +1850,10 @@ function viewSetup() {
       select([["auto", "Korean tracks only"], ["always", "Always"], ["off", "Off"]], CFG.melon, function (v) { CFG.melon = v; saveSettings(); })
     ]),
     h("div", { class: "mf-line" }, [
+      h("span", { text: "Speed" }),
+      select([["fast", "Fast: stop at the first confident source"], ["thorough", "Thorough: ask every source"]], CFG.strategy, function (v) { CFG.strategy = v; saveSettings(); })
+    ]),
+    h("div", { class: "mf-line" }, [
       h("span", { text: "iTunes storefront" }),
       select(COUNTRIES.map(function (c) { return [c, c]; }), CFG.country, function (v) { CFG.country = v; saveSettings(); })
     ]),
@@ -1686,20 +1874,23 @@ async function startScan(tracksOverride) {
   if (!tracks.length) { S.view = "setup"; S.msg = CFG.scope === "current" ? "Nothing is playing." : "No tracks match that scope."; render(); return; }
   if (!CFG.itunes && !CFG.deezer && CFG.melon === "off") { S.view = "setup"; S.msg = "Turn on at least one source."; render(); return; }
   S.results = [];
-  S.scan = { done: 0, total: tracks.length, cancel: false, current: "" };
+  resetLimiters();
+  S.scan = { done: 0, total: tracks.length, cancel: false, current: "", phase: "" };
   S.view = "scan";
   render();
-  for (var i = 0; i < tracks.length; i++) {
-    if (S.scan.cancel || !ui.body) break;
-    S.scan.current = (tracks[i].title || tracks[i].name || "") + (tracks[i].artist ? " — " + tracks[i].artist : "");
-    updateProgress();
-    var p;
-    try { p = await analyze(tracks[i]); }
-    catch (error) { p = { local: readLocal(tracks[i]), cands: [], conf: 0, fields: {}, status: "error", error: String(error && error.message || error) }; }
-    S.results.push(p);
-    S.scan.done = i + 1;
-    updateProgress();
-  }
+  var ticker = setInterval(updateProgress, 500);
+  try {
+    S.scan.phase = "albums";
+    await prefetchAlbums(tracks, function (i, n, name) { S.scan.current = "Album " + i + " of " + n + ": " + name; updateProgress(); });
+    S.scan.phase = "tracks";
+    S.results = await analyzeAll(tracks, function (done, t, out) {
+      S.scan.done = done;
+      S.scan.current = (t.title || t.name || "") + (t.artist ? " — " + t.artist : "");
+      S.results = out.filter(Boolean);
+      updateProgress();
+    }, function () { return S.scan.cancel || !ui.body; });
+  } finally { clearInterval(ticker); }
+  if (!ui.body) return;
   S.view = "results";
   render();
 }
@@ -1709,7 +1900,9 @@ function updateProgress() {
   if (bar && S.scan) bar.style.width = Math.round(100 * S.scan.done / Math.max(1, S.scan.total)) + "%";
   if (text && S.scan) {
     var found = S.results.filter(function (r) { return r.status === "found"; }).length;
-    text.textContent = S.scan.done + " of " + S.scan.total + " checked · " + found + " with suggestions\n" + (S.scan.current || "");
+    var status = limiterStatus();
+    text.textContent = (S.scan.phase === "albums" ? "Looking up albums first so their tracks need no extra requests\n" : S.scan.done + " of " + S.scan.total + " checked · " + found + " with suggestions\n") +
+      (S.scan.current || "") + (status ? "\n" + status : "");
   }
 }
 
@@ -1748,13 +1941,14 @@ function viewResults() {
   var fine = S.results.filter(function (r) { return r.status === "ok"; }).length;
   var none = S.results.filter(function (r) { return r.status === "nomatch" || r.status === "error"; }).length;
   var canText = !!hostUpdate(), count = changeCount();
+  var reused = S.results.filter(function (r) { return r.cands.some(function (c) { return c.fromAlbum; }); }).length;
   var apply = h("button", {
     class: "mf-btn mf-primary", text: "Apply " + count.fields + " change" + (count.fields === 1 ? "" : "s") + " to " + count.tracks + " track" + (count.tracks === 1 ? "" : "s"),
     disabled: !count.fields, onclick: doApply
   });
   var nodes = [
     h("div", { class: "mf-sticky" }, [
-      h("div", { class: "mf-note", style: "padding-top:0", text: found.length + " track" + (found.length === 1 ? "" : "s") + " with suggestions · " + fine + " already fine · " + none + " without a confident match" }),
+      h("div", { class: "mf-note", style: "padding-top:0", text: found.length + " track" + (found.length === 1 ? "" : "s") + " with suggestions · " + fine + " already fine · " + none + " without a confident match" + (reused ? " · " + reused + " matched from album tracklists" : "") }),
       h("div", { class: "mf-bar", style: "margin:0 0 4px" }, [
         h("button", { class: "mf-btn", text: "Tick all fills", onclick: function () { setAll(function (p, f) { return f.state === "fill" && p.conf >= MIN_AUTO && (f.key === "cover" || canText); }); } }),
         h("button", { class: "mf-btn", text: "Tick all covers", onclick: function () { setAll(function (p, f) { return f.key === "cover"; }); } }),
@@ -1765,6 +1959,7 @@ function viewResults() {
         apply
       ])
     ]),
+    pausedSources().length ? h("div", { class: "mf-banner", text: pausedSources().join(", ") + " hit its rate limit and was skipped for the rest of the run. Run Auto-fix again later for the tracks it missed." }) : null,
     S.msg ? h("div", { class: "mf-note " + (/failed|Could not/.test(S.msg) ? "mf-err" : "mf-ok"), text: S.msg }) : null
   ];
   if (!found.length) nodes.push(h("div", { class: "mf-note", text: "Nothing to fix in this batch." }));
@@ -1980,6 +2175,7 @@ MetadataFixer.__test = {
   applyChecked: applyChecked, commit: commit, undoBatch: undoBatch, loadHistory: loadHistory, startScan: startScan,
   openPanel: openPanel, openEditor: openEditor, saveEditor: saveEditor, editorDiff: editorDiff, applyBulk: applyBulk,
   getE: function () { return E; }, filteredTracks: filteredTracks, titleSim: titleSim, artistSim: artistSim,
-  hasUpdate: function () { return !!hostUpdate(); }
+  hasUpdate: function () { return !!hostUpdate(); },
+  prefetchAlbums: prefetchAlbums, analyzeAll: analyzeAll, resetLimiters: resetLimiters, limiterStatus: limiterStatus, pausedSources: pausedSources, LIM: function () { return LIM; }, resetCaches: function () { SEARCH_CACHE = {}; ALBUM_LISTS = {}; }
 };
 })();
